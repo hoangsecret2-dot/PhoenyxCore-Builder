@@ -23,7 +23,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout Builder Repo (lay phoenyx.config)
+      - name: Checkout Builder Repo
         uses: actions/checkout@v4
 
       - name: Cai goi phu thuoc
