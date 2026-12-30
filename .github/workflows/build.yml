@@ -63,12 +63,13 @@ jobs:
           git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
             https://github.com/Joshabys-Xiaomi-12-Org/android_kernel_xiaomi_sm8450.git kernel
 
-      - name: Cap nhat KernelSU-Next (neu chon)
+      - name: Cap nhat KernelSU-Next (pershoot dev-susfs)
         if: ${{ inputs.ksu_mode == 'update_ksun_susfs' }}
         working-directory: kernel
         run: |
-          rm -rf KernelSU-Next KernelSU
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next-susfs/kernel/setup.sh" | bash -s next-susfs
+          set -e
+          rm -rf KernelSU-Next KernelSU drivers/kernelsu
+          curl -fsSL "https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
 
       - name: Bien dich Kernel Image
         working-directory: kernel
