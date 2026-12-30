@@ -11,13 +11,10 @@ on:
         description: 'Giu nguyen de khop vermagic vendor_dlkm'
         default: '-PhoenyxCore.LTO.v4'
         required: true
-      ksu_mode:
-        description: 'Che do KernelSU Next'
-        type: choice
-        default: 'keep_repo'
-        options:
-          - keep_repo
-          - update_ksun_susfs
+      susfs_branch:
+        description: 'Branch cua simonpunk/susfs4ksu'
+        default: 'gki-android15-6.6'
+        required: true
 
 jobs:
   build:
@@ -30,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y bc bison build-essential ccache curl flex git \
-            libelf-dev libncurses-dev libssl-dev python3 tar xz-utils zip zstd
+            libelf-dev libncurses-dev libssl-dev patch python3 tar xz-utils zip zstd
 
       - name: Tai Greenforce (Cirrus) Clang 24 moi nhat
         env:
@@ -63,11 +60,14 @@ jobs:
           git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
             https://github.com/Joshabys-Xiaomi-12-Org/android_kernel_xiaomi_sm8450.git kernel
 
-      - name: Cap nhat KernelSU-Next (pershoot dev-susfs)
-        if: ${{ inputs.ksu_mode == 'update_ksun_susfs' }}
-        working-directory: kernel
+      - name: Tich hop KernelSU-Next + SuSFS4KSU (gki-android15-6.6)
         run: |
           set -e
+          git clone --depth=1 -b "${{ inputs.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          cp -r susfs4ksu/kernel_patches/fs/* kernel/fs/
+          cp -r susfs4ksu/kernel_patches/include/linux/* kernel/include/linux/
+          cd kernel
+          patch -p1 --fuzz=3 < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch
           rm -rf KernelSU-Next KernelSU drivers/kernelsu
           curl -fsSL "https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
 
