@@ -33,19 +33,30 @@ jobs:
             libelf-dev libncurses-dev libssl-dev python3 tar xz-utils zip zstd
 
       - name: Tai Greenforce (Cirrus) Clang 24 moi nhat
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -e
           mkdir -p clang
-          URL=$(curl -s https://api.github.com/repos/greenforce-project/greenforce_clang/releases/latest \
-            | grep -oE 'https://[^"]+\.tar\.(zst|xz|gz)' | head -n 1)
+          URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/greenforce-project/greenforce_clang/releases/latest \
+            | grep -oE 'https://[^"]+\.tar\.(zst|xz|gz)' | head -n 1 || true)
+          if [ -z "$URL" ]; then
+            URL=$(curl -fsSL https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-main-link.txt | tr -d '\r\n')
+          fi
           echo "Downloading Clang: $URL"
-          curl -L "$URL" -o clang_archive
+          curl -fSL "$URL" -o clang_archive
           if [[ "$URL" == *.tar.zst ]]; then
             tar --use-compress-program=unzstd -xf clang_archive -C clang
           else
             tar -xf clang_archive -C clang
           fi
           rm -f clang_archive
-          echo "CLANG_BIN=$(find $PWD/clang -name clang -type f | head -n 1 | xargs dirname)" >> $GITHUB_ENV
+          CLANG_BIN=$(find "$PWD/clang" -name ld.lld \( -type f -o -type l \) | head -n 1 | xargs dirname)
+          echo "Found CLANG_BIN=$CLANG_BIN"
+          "$CLANG_BIN/clang" --version
+          "$CLANG_BIN/ld.lld" --version
+          echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
 
       - name: Clone kernel PhoenyxCore 6.6
         run: |
@@ -62,6 +73,7 @@ jobs:
       - name: Bien dich Kernel Image
         working-directory: kernel
         run: |
+          set -e
           export PATH="${{ env.CLANG_BIN }}:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
