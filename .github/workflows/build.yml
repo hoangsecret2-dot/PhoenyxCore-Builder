@@ -84,6 +84,9 @@ jobs:
           scripts/config --file out/.config --set-str LOCALVERSION ""
           scripts/config --file out/.config --disable LOCALVERSION_AUTO
           scripts/config --file out/.config --disable WERROR
+          scripts/config --file out/.config --disable MODULE_SIG_PROTECT
+          scripts/config --file out/.config --disable TRIM_UNUSED_KSYMS
+          scripts/config --file out/.config --set-str UNUSED_KSYMS_WHITELIST ""
           make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             LOCALVERSION="${{ inputs.localversion }}" olddefconfig
           echo "=== KERNEL RELEASE ==="
@@ -93,7 +96,7 @@ jobs:
             KCFLAGS="-Wno-error" \
             LOCALVERSION="${{ inputs.localversion }}" Image 2>&1 | tee build.log; then
             echo "=== ERROR SUMMARY ==="
-            grep -n -B1 -A4 "error:" build.log | tail -n 60 || true
+            grep -n -E "error:|No rule to make target|undefined reference|fatal error" build.log | tail -n 60 || true
             exit 1
           fi
 
