@@ -82,6 +82,33 @@ jobs:
           rm -rf KernelSU-Next KernelSU drivers/kernelsu
           curl -fsSL "https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
 
+      - name: An context SELinux adbroot cua LineageOS khoi app
+        if: ${{ !inputs.skip_ksu_susfs }}
+        working-directory: kernel
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import sys
+
+          p = Path("security/selinux/selinuxfs.c")
+          src = p.read_text()
+          anchor = "rv = write_op[ino](file, data, size);"
+          if anchor not in src:
+              print("ERROR: anchor not found in selinuxfs.c", file=sys.stderr)
+              sys.exit(1)
+
+          patch = (
+              'if ((ino == SEL_CONTEXT || ino == SEL_ACCESS) &&\n'
+              '\t    current_uid().val >= 10000 &&\n'
+              '\t    strstr(data, "adbroot"))\n'
+              '\t\treturn -EINVAL;\n\n\t'
+              + anchor
+          )
+          if 'strstr(data, "adbroot")' not in src:
+              p.write_text(src.replace(anchor, patch, 1))
+              print("Patched security/selinux/selinuxfs.c successfully")
+          EOF
+
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
         working-directory: kernel
         run: |
