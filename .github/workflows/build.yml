@@ -328,6 +328,199 @@ jobs:
             drivers/kernelsu/feature/selinux_hide*.c \
             KernelSU-Next/kernel/feature/selinux_hide*.c 2>/dev/null || true
 
+      - name: An LineageFrameworksOverlay (mien tru app_zygote) va scrub procfs Lineage
+        if: ${{ !inputs.skip_ksu_susfs }}
+        working-directory: kernel
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import re, sys
+
+          def ensure_includes(src: str, headers: list[str]) -> str:
+              for h in headers:
+                  inc = f"#include <{h}>"
+                  if inc not in src:
+                      if "#include <linux/sched.h>" in src:
+                          src = src.replace("#include <linux/sched.h>", f"#include <linux/sched.h>\n{inc}", 1)
+                      else:
+                          src = f"{inc}\n" + src
+              return src
+
+          # 1. Patch fs/namei.c: hide LineageFrameworksOverlay.apk from untrusted_app while exempting app_zygote
+          p_namei = Path("fs/namei.c")
+          src_n = ensure_includes(p_namei.read_text(), ["linux/cred.h", "linux/preempt.h", "linux/security.h", "linux/string.h"])
+
+          helper = (
+              "\nstatic bool is_lineage_overlay_hidden_for_current(const char *path)\n"
+              "{\n"
+              "\tu32 sid = 0;\n"
+              "\tchar *ctx = NULL;\n"
+              "\tu32 ctx_len = 0;\n"
+              "\tbool is_app_zygote = false;\n\n"
+              "\tif (!in_task() || current_uid().val < 10000 || !path)\n"
+              "\t\treturn false;\n"
+              "\tif (!strstr(path, \"LineageFrameworksOverlay.apk\"))\n"
+              "\t\treturn false;\n"
+              "\tif (strstr(current->comm, \"zygote\") ||\n"
+              "\t    (current->group_leader && strstr(current->group_leader->comm, \"zygote\")))\n"
+              "\t\treturn false;\n"
+              "\tsecurity_current_getsecid_subj(&sid);\n"
+              "\tif (sid && security_secid_to_secctx(sid, &ctx, &ctx_len) == 0 && ctx) {\n"
+              "\t\tif (strnstr(ctx, \":app_zygote:\", ctx_len))\n"
+              "\t\t\tis_app_zygote = true;\n"
+              "\t\tsecurity_release_secctx(ctx, ctx_len);\n"
+              "\t}\n"
+              "\treturn !is_app_zygote;\n"
+              "}\n\n"
+          )
+
+          m_fl = re.search(
+              r'int\s+filename_lookup\s*\(\s*int\s+\w+\s*,\s*struct\s+filename\s*\*\s*(\w+)\s*,[^)]*\)\s*\{',
+              src_n,
+              re.S,
+          )
+          if not m_fl:
+              print("ERROR: filename_lookup not found in fs/namei.c", file=sys.stderr)
+              sys.exit(1)
+          fl_var = m_fl.group(1)
+
+          if "is_lineage_overlay_hidden_for_current" not in src_n:
+              src_n = src_n[:m_fl.start()] + helper + src_n[m_fl.start():]
+              # Re-locate filename_lookup after helper insertion
+              m_fl = re.search(
+                  r'int\s+filename_lookup\s*\(\s*int\s+\w+\s*,\s*struct\s+filename\s*\*\s*(\w+)\s*,[^)]*\)\s*\{',
+                  src_n,
+                  re.S,
+              )
+              fl_body = src_n[m_fl.end():m_fl.end() + 800]
+              m_err = re.search(r'(if\s*\(\s*IS_ERR\s*\(\s*' + re.escape(fl_var) + r'\s*\)\s*\)\s*\n\s*return\s+PTR_ERR\s*\(\s*' + re.escape(fl_var) + r'\s*\)\s*;)', fl_body)
+              if not m_err:
+                  print("ERROR: IS_ERR anchor not found in filename_lookup", file=sys.stderr)
+                  sys.exit(1)
+              ins_fl = m_fl.end() + m_err.end(1)
+              src_n = (
+                  src_n[:ins_fl]
+                  + f"\n\tif (is_lineage_overlay_hidden_for_current({fl_var}->name))\n\t\treturn -ENOENT;\n"
+                  + src_n[ins_fl:]
+              )
+              print(f"[OK] Patched filename_lookup in fs/namei.c (var={fl_var})")
+
+              m_fo = re.search(
+                  r'struct\s+file\s*\*\s*do_filp_open\s*\(\s*int\s+\w+\s*,\s*struct\s+filename\s*\*\s*(\w+)\s*,[^)]*\)\s*\{',
+                  src_n,
+                  re.S,
+              )
+              if not m_fo:
+                  print("ERROR: do_filp_open not found in fs/namei.c", file=sys.stderr)
+                  sys.exit(1)
+              fo_var = m_fo.group(1)
+              fo_body = src_n[m_fo.end():m_fo.end() + 800]
+              m_sn = re.search(r'(\tset_nameidata\s*\()', fo_body)
+              if not m_sn:
+                  print("ERROR: set_nameidata anchor not found in do_filp_open", file=sys.stderr)
+                  sys.exit(1)
+              ins_fo = m_fo.end() + m_sn.start(1)
+              src_n = (
+                  src_n[:ins_fo]
+                  + f"\tif ({fo_var} && !IS_ERR({fo_var}) &&\n"
+                  + f"\t    is_lineage_overlay_hidden_for_current({fo_var}->name))\n"
+                  + f"\t\treturn ERR_PTR(-ENOENT);\n\n"
+                  + src_n[ins_fo:]
+              )
+              print(f"[OK] Patched do_filp_open in fs/namei.c (var={fo_var})")
+              p_namei.write_text(src_n)
+
+          # 2. Patch fs/seq_file.c: scrub Lineage/lineage -> Unknown/unknown in /proc/<pid>/{maps,smaps,numa_maps}
+          p_seq = Path("fs/seq_file.c")
+          src_s = ensure_includes(p_seq.read_text(), ["linux/cred.h", "linux/preempt.h", "linux/string.h"])
+          m_sp = re.search(
+              r'int\s+seq_file_path\s*\(\s*struct\s+seq_file\s*\*\s*(\w+)\s*,\s*struct\s+file\s*\*\s*(\w+)\s*,\s*const\s+char\s*\*\s*(\w+)\s*\)\s*\{\s*return\s+seq_path\s*\(\s*\1\s*,\s*&\s*\2->f_path\s*,\s*\3\s*\)\s*;\s*\}',
+              src_s,
+              re.S,
+          )
+          if not m_sp:
+              print("ERROR: seq_file_path not matched in fs/seq_file.c", file=sys.stderr)
+              sys.exit(1)
+          if "lineage_procfs_seq_scrub" not in src_s:
+              mv, fv, ev = m_sp.group(1), m_sp.group(2), m_sp.group(3)
+              new_sp = (
+                  f"int seq_file_path(struct seq_file *{mv}, struct file *{fv}, const char *{ev})\n"
+                  f"{{\n"
+                  f"\t/* lineage_procfs_seq_scrub */\n"
+                  f"\tsize_t start = {mv}->count;\n"
+                  f"\tint res = seq_path({mv}, &{fv}->f_path, {ev});\n\n"
+                  f"\tif (in_task() && current_uid().val >= 10000 &&\n"
+                  f"\t    {mv}->buf && {mv}->count > start && {mv}->count <= {mv}->size) {{\n"
+                  f"\t\tchar *p = {mv}->buf + start;\n"
+                  f"\t\tsize_t len = {mv}->count - start;\n"
+                  f"\t\tchar *hit;\n\n"
+                  f"\t\twhile (len >= 7 && (hit = strnstr(p, \"Lineage\", len)) != NULL) {{\n"
+                  f"\t\t\tmemcpy(hit, \"Unknown\", 7);\n"
+                  f"\t\t\tlen -= (hit - p) + 7;\n"
+                  f"\t\t\tp = hit + 7;\n"
+                  f"\t\t}}\n"
+                  f"\t\tp = {mv}->buf + start;\n"
+                  f"\t\tlen = {mv}->count - start;\n"
+                  f"\t\twhile (len >= 7 && (hit = strnstr(p, \"lineage\", len)) != NULL) {{\n"
+                  f"\t\t\tmemcpy(hit, \"unknown\", 7);\n"
+                  f"\t\t\tlen -= (hit - p) + 7;\n"
+                  f"\t\t\tp = hit + 7;\n"
+                  f"\t\t}}\n"
+                  f"\t}}\n"
+                  f"\treturn res;\n"
+                  f"}}"
+              )
+              src_s = src_s[:m_sp.start()] + new_sp + src_s[m_sp.end():]
+              p_seq.write_text(src_s)
+              print("[OK] Patched seq_file_path in fs/seq_file.c")
+
+          # 3. Patch fs/proc/base.c: scrub Lineage/lineage -> Unknown/unknown in /proc/<pid>/{fd,map_files} readlink
+          p_base = Path("fs/proc/base.c")
+          src_b = ensure_includes(p_base.read_text(), ["linux/cred.h", "linux/preempt.h", "linux/string.h"])
+          m_rl = re.search(
+              r'static\s+int\s+do_proc_readlink\s*\([^)]*\)\s*\{',
+              src_b,
+              re.S,
+          )
+          if not m_rl:
+              print("ERROR: do_proc_readlink not found in fs/proc/base.c", file=sys.stderr)
+              sys.exit(1)
+          if "lineage_procfs_readlink_scrub" not in src_b:
+              rl_body = src_b[m_rl.end():m_rl.end() + 1200]
+              m_ctu = re.search(r'(\tif\s*\(\s*copy_to_user\s*\(\s*buffer\s*,\s*pathname\s*,\s*len\s*\)\s*\))', rl_body)
+              if not m_ctu:
+                  print("ERROR: copy_to_user anchor not found in do_proc_readlink", file=sys.stderr)
+                  sys.exit(1)
+              ins_rl = m_rl.end() + m_ctu.start(1)
+              scrub_rl = (
+                  "\t/* lineage_procfs_readlink_scrub */\n"
+                  "\tif (in_task() && current_uid().val >= 10000 && pathname && len >= 7) {\n"
+                  "\t\tchar *p = pathname;\n"
+                  "\t\tint rem = len;\n"
+                  "\t\tchar *hit;\n\n"
+                  "\t\twhile (rem >= 7 && (hit = strnstr(p, \"Lineage\", rem)) != NULL) {\n"
+                  "\t\t\tmemcpy(hit, \"Unknown\", 7);\n"
+                  "\t\t\trem -= (hit - p) + 7;\n"
+                  "\t\t\tp = hit + 7;\n"
+                  "\t\t}\n"
+                  "\t\tp = pathname;\n"
+                  "\t\trem = len;\n"
+                  "\t\twhile (rem >= 7 && (hit = strnstr(p, \"lineage\", rem)) != NULL) {\n"
+                  "\t\t\tmemcpy(hit, \"unknown\", 7);\n"
+                  "\t\t\trem -= (hit - p) + 7;\n"
+                  "\t\t\tp = hit + 7;\n"
+                  "\t\t}\n"
+                  "\t}\n"
+              )
+              src_b = src_b[:ins_rl] + scrub_rl + src_b[ins_rl:]
+              p_base.write_text(src_b)
+              print("[OK] Patched do_proc_readlink in fs/proc/base.c")
+          EOF
+          echo "=== VERIFY LINEAGE OVERLAY + PROCFS PATCHES ==="
+          grep -n -C 3 'is_lineage_overlay_hidden_for_current' fs/namei.c || true
+          grep -n -C 3 'lineage_procfs_seq_scrub' fs/seq_file.c || true
+          grep -n -C 3 'lineage_procfs_readlink_scrub' fs/proc/base.c || true
+
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
         working-directory: kernel
         run: |
