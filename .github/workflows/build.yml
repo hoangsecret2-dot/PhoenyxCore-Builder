@@ -90,7 +90,17 @@ jobs:
           from pathlib import Path
           import re, sys
 
-          # 1. Patch security/selinux/selinuxfs.c
+          def ensure_includes(src: str, headers: list[str]) -> str:
+              for h in headers:
+                  inc = f"#include <{h}>"
+                  if inc not in src:
+                      if "#include <linux/sched.h>" in src:
+                          src = src.replace("#include <linux/sched.h>", f"#include <linux/sched.h>\n{inc}", 1)
+                      else:
+                          src = f"{inc}\n" + src
+              return src
+
+          # 1. Patch security/selinux/selinuxfs.c (/sys/fs/selinux/context & /access)
           p1 = Path("security/selinux/selinuxfs.c")
           src1 = p1.read_text()
           anchor1 = "rv = write_op[ino](file, data, size);"
@@ -106,15 +116,11 @@ jobs:
                   + anchor1
               )
               p1.write_text(src1.replace(anchor1, patch1, 1))
-              print("Patched security/selinux/selinuxfs.c successfully")
+              print("[OK] Patched security/selinux/selinuxfs.c")
 
-          # 2. Patch security/selinux/ss/services.c
+          # 2. Patch security/selinux/ss/services.c (live policy parser)
           p2 = Path("security/selinux/ss/services.c")
-          src2 = p2.read_text()
-          if "#include <linux/cred.h>" not in src2:
-              src2 = src2.replace("#include <linux/sched.h>", "#include <linux/sched.h>\n#include <linux/cred.h>", 1)
-          if "#include <linux/preempt.h>" not in src2:
-              src2 = src2.replace("#include <linux/sched.h>", "#include <linux/sched.h>\n#include <linux/preempt.h>", 1)
+          src2 = ensure_includes(p2.read_text(), ["linux/cred.h", "linux/preempt.h"])
           fn_idx = src2.find("static int security_context_to_sid_core(")
           if fn_idx == -1:
               print("ERROR: security_context_to_sid_core not found in services.c", file=sys.stderr)
@@ -135,54 +141,156 @@ jobs:
               )
               src2 = src2[:start] + patch2 + src2[end:]
               p2.write_text(src2)
-              print("Patched security/selinux/ss/services.c successfully")
+              print("[OK] Patched security/selinux/ss/services.c")
 
-          # 3. Patch KernelSU-Next selinux_hide.c (backup_sepolicy parser bypasses services.c!)
-          candidates = list(Path("drivers/kernelsu").rglob("selinux_hide.c")) + list(Path("KernelSU-Next").rglob("selinux_hide.c"))
-          if not candidates:
-              print("ERROR: selinux_hide.c not found under drivers/kernelsu or KernelSU-Next", file=sys.stderr)
-              sys.exit(1)
-          p3 = candidates[0].resolve()
-          src3 = p3.read_text()
-          if "#include <linux/preempt.h>" not in src3:
-              src3 = "#include <linux/preempt.h>\n" + src3
-
-          fn_pat = re.compile(
-              r'security_context_to_sid_with_policy\s*\(([^)]*const\s+char\s*\*\s*(\w+)\s*,\s*(?:u32|size_t|unsigned\s+int|int)\s+(\w+)[^)]*)\)\s*\{',
+          # 3. Patch security/selinux/hooks.c (direct guard on setprocattr & inode_setxattr)
+          p_hooks = Path("security/selinux/hooks.c")
+          src_h = ensure_includes(p_hooks.read_text(), ["linux/cred.h", "linux/preempt.h"])
+          # 3a. selinux_setprocattr
+          m_sp = re.search(
+              r'static\s+int\s+selinux_setprocattr\s*\([^)]*\bvoid\s*\*\s*(\w+)\s*,\s*size_t\s+(\w+)\s*\)\s*\{',
+              src_h,
               re.S,
           )
-          fm = fn_pat.search(src3)
-          if not fm:
-              print("ERROR: security_context_to_sid_with_policy definition not found in", p3, file=sys.stderr)
-              for line in src3.splitlines():
-                  if "context_to_sid" in line or "string_to_context" in line:
-                      print("  HINT:", line, file=sys.stderr)
-              sys.exit(1)
+          if m_sp and 'adbroot_setprocattr_guard' not in src_h:
+              val_v, sz_v = m_sp.group(1), m_sp.group(2)
+              # Insert right after first `if (!size)` or `if (size` check inside selinux_setprocattr
+              b_start = m_sp.end()
+              m_sz = re.search(r'(if\s*\(\s*!' + re.escape(sz_v) + r'\s*\)[^;]*;)', src_h[b_start:b_start + 1500])
+              if m_sz:
+                  ins = b_start + m_sz.end(1)
+                  guard = (
+                      f'\n\n\t/* adbroot_setprocattr_guard */\n'
+                      f'\tif (in_task() && current_uid().val >= 10000 &&\n'
+                      f'\t    {val_v} && {sz_v} >= 7 &&\n'
+                      f'\t    strnstr((const char *){val_v}, "adbroot", {sz_v}))\n'
+                      f'\t\treturn -EINVAL;'
+                  )
+                  src_h = src_h[:ins] + guard + src_h[ins:]
+                  print("[OK] Patched selinux_setprocattr in security/selinux/hooks.c")
+          # 3b. selinux_inode_setxattr (NETLINK_SELINUX socket relabel)
+          m_sx = re.search(
+              r'static\s+int\s+selinux_inode_setxattr\s*\([^)]*\bconst\s+char\s*\*\s*(\w+)\s*,\s*const\s+void\s*\*\s*(\w+)\s*,\s*size_t\s+(\w+)[^)]*\)\s*\{',
+              src_h,
+              re.S,
+          )
+          if m_sx and 'adbroot_setxattr_guard' not in src_h:
+              name_v, val_v, sz_v = m_sx.group(1), m_sx.group(2), m_sx.group(3)
+              b_start = m_sx.end()
+              m_xn = re.search(r'(if\s*\(\s*strcmp\s*\(\s*' + re.escape(name_v) + r'\s*,\s*XATTR_NAME_SELINUX\s*\)\s*\)\s*\{?[^}]*?\})', src_h[b_start:b_start + 1500], re.S)
+              if not m_xn:
+                  m_xn = re.search(r'(if\s*\(\s*strcmp\s*\(\s*' + re.escape(name_v) + r'\s*,\s*XATTR_NAME_SELINUX\s*\)\s*\)\s*\n\s*return[^;]*;)', src_h[b_start:b_start + 1500])
+              if m_xn:
+                  ins = b_start + m_xn.end(1)
+                  guard = (
+                      f'\n\n\t/* adbroot_setxattr_guard */\n'
+                      f'\tif (in_task() && current_uid().val >= 10000 &&\n'
+                      f'\t    {val_v} && {sz_v} >= 7 &&\n'
+                      f'\t    strnstr((const char *){val_v}, "adbroot", {sz_v}))\n'
+                      f'\t\treturn -EINVAL;'
+                  )
+                  src_h = src_h[:ins] + guard + src_h[ins:]
+                  print("[OK] Patched selinux_inode_setxattr in security/selinux/hooks.c")
+          p_hooks.write_text(src_h)
 
-          ctx_var, len_var = fm.group(2), fm.group(3)
-          body_start = fm.end()
-          einval_m = re.search(r'(if\s*\([^;\n]*!' + re.escape(len_var) + r'[^;\n]*\)\s*\n?\s*return\s+-EINVAL;)', src3[body_start:body_start + 1200])
-          if not einval_m:
-              einval_m = re.search(r'(return\s+-EINVAL;)', src3[body_start:body_start + 1200])
-          if not einval_m:
-              print("ERROR: no EINVAL anchor found inside security_context_to_sid_with_policy", file=sys.stderr)
-              sys.exit(1)
-
-          marker = f'strnstr({ctx_var}, "adbroot", {len_var})'
-          if marker not in src3:
-              ins_start = body_start + einval_m.start(1)
-              ins_end = body_start + einval_m.end(1)
-              patch3 = (
-                  einval_m.group(1)
-                  + f'\n\n\tif (in_task() && current_uid().val >= 10000 &&\n'
-                  f'\t    {ctx_var} && {len_var} >= 7 &&\n'
-                  f'\t    strnstr({ctx_var}, "adbroot", {len_var}))\n'
-                  f'\t\treturn -EINVAL;'
+          # 4. Patch KernelSU-Next selinux_hide*.c (wrapper around security_context_to_sid_with_policy
+          #    so it ALWAYS runs first, avoiding dead-code insertion after an inner `return -EINVAL;`)
+          candidates = sorted(
+              set(
+                  p.resolve()
+                  for base in (Path("drivers/kernelsu"), Path("KernelSU-Next"))
+                  if base.exists()
+                  for p in base.rglob("selinux_hide*.c")
               )
-              src3 = src3[:ins_start] + patch3 + src3[ins_end:]
+          )
+          if not candidates:
+              print("ERROR: selinux_hide*.c not found", file=sys.stderr)
+              sys.exit(1)
+
+          patched_any_ksu = False
+          for p3 in candidates:
+              src3 = p3.read_text()
+              if "security_context_to_sid_with_policy" not in src3:
+                  continue
+              src3 = ensure_includes(src3, ["linux/cred.h", "linux/preempt.h"])
+
+              # Match full definition of security_context_to_sid_with_policy(...)
+              fn_pat = re.compile(
+                  r'((?:static\s+)?int\s+)(security_context_to_sid_with_policy)\s*\(([^)]+)\)\s*\{',
+                  re.S,
+              )
+              fm = fn_pat.search(src3)
+              if not fm:
+                  print(f"WARN: security_context_to_sid_with_policy definition not matched in {p3}", file=sys.stderr)
+                  continue
+
+              if "__orig_security_context_to_sid_with_policy" in src3:
+                  patched_any_ksu = True
+                  continue
+
+              prefix = fm.group(1)
+              params_raw = fm.group(3)
+              # Parse parameter names & find (const char *ctx, len)
+              param_list = [x.strip() for x in params_raw.split(",") if x.strip()]
+              arg_names = []
+              ctx_var = None
+              len_var = None
+              for idx, param in enumerate(param_list):
+                  nm = re.search(r'(\w+)\s*$', param)
+                  if not nm:
+                      print(f"ERROR: cannot parse param '{param}' in {p3}", file=sys.stderr)
+                      sys.exit(1)
+                  name = nm.group(1)
+                  arg_names.append(name)
+                  if ctx_var is None and "char" in param and "*" in param:
+                      ctx_var = name
+                  elif ctx_var is not None and len_var is None:
+                      len_var = name
+
+              if not ctx_var or not len_var:
+                  print(f"ERROR: could not identify ctx/len params in {params_raw}", file=sys.stderr)
+                  sys.exit(1)
+
+              # Find the matching closing brace of security_context_to_sid_with_policy
+              depth = 1
+              pos = fm.end()
+              while pos < len(src3) and depth > 0:
+                  ch = src3[pos]
+                  if ch == '{':
+                      depth += 1
+                  elif ch == '}':
+                      depth -= 1
+                  pos += 1
+              if depth != 0:
+                  print(f"ERROR: unbalanced braces in {p3}", file=sys.stderr)
+                  sys.exit(1)
+
+              orig_def = (
+                  f"static int __orig_security_context_to_sid_with_policy({params_raw}) {{"
+                  + src3[fm.end():pos]
+              )
+              wrapper = (
+                  f"\n\n{prefix}security_context_to_sid_with_policy({params_raw})\n"
+                  f"{{\n"
+                  f"\tif (in_task() && current_uid().val >= 10000 &&\n"
+                  f"\t    {ctx_var} && {len_var} >= 7 &&\n"
+                  f"\t    strnstr({ctx_var}, \"adbroot\", {len_var}))\n"
+                  f"\t\treturn -EINVAL;\n"
+                  f"\treturn __orig_security_context_to_sid_with_policy({', '.join(arg_names)});\n"
+                  f"}}\n"
+              )
+              src3 = src3[:fm.start()] + orig_def + wrapper + src3[pos:]
               p3.write_text(src3)
-              print(f"Patched {p3} (ctx={ctx_var}, len={len_var}) successfully")
+              patched_any_ksu = True
+              print(f"[OK] Wrapped security_context_to_sid_with_policy in {p3} (ctx={ctx_var}, len={len_var})")
+
+          if not patched_any_ksu:
+              print("ERROR: failed to patch any selinux_hide*.c file", file=sys.stderr)
+              sys.exit(1)
           EOF
+          echo "=== VERIFY ADBROOT PATCH DIFF ==="
+          git diff -- security/selinux/ || true
+          grep -n -C 6 'adbroot' drivers/kernelsu/feature/selinux_hide*.c KernelSU-Next/kernel/feature/selinux_hide*.c 2>/dev/null || true
 
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
         working-directory: kernel
