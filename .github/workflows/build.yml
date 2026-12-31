@@ -143,32 +143,45 @@ jobs:
               p2.write_text(src2)
               print("[OK] Patched security/selinux/ss/services.c")
 
-          # 3. Patch security/selinux/hooks.c (direct guard on setprocattr & inode_setxattr)
+          # 3. Patch security/selinux/hooks.c (BOTH SuSFS active hooks AND stock fallback hooks)
           p_hooks = Path("security/selinux/hooks.c")
           src_h = ensure_includes(p_hooks.read_text(), ["linux/cred.h", "linux/preempt.h"])
-          # 3a. selinux_setprocattr
-          m_sp = re.search(
-              r'static\s+int\s+selinux_setprocattr\s*\([^)]*\bvoid\s*\*\s*(\w+)\s*,\s*size_t\s+(\w+)\s*\)\s*\{',
-              src_h,
-              re.S,
-          )
-          if m_sp and 'adbroot_setprocattr_guard' not in src_h:
-              val_v, sz_v = m_sp.group(1), m_sp.group(2)
-              # Insert right after first `if (!size)` or `if (size` check inside selinux_setprocattr
-              b_start = m_sp.end()
-              m_sz = re.search(r'(if\s*\(\s*!' + re.escape(sz_v) + r'\s*\)[^;]*;)', src_h[b_start:b_start + 1500])
-              if m_sz:
-                  ins = b_start + m_sz.end(1)
-                  guard = (
-                      f'\n\n\t/* adbroot_setprocattr_guard */\n'
-                      f'\tif (in_task() && current_uid().val >= 10000 &&\n'
-                      f'\t    {val_v} && {sz_v} >= 7 &&\n'
-                      f'\t    strnstr((const char *){val_v}, "adbroot", {sz_v}))\n'
-                      f'\t\treturn -EINVAL;'
-                  )
-                  src_h = src_h[:ins] + guard + src_h[ins:]
-                  print("[OK] Patched selinux_setprocattr in security/selinux/hooks.c")
-          # 3b. selinux_inode_setxattr (NETLINK_SELINUX socket relabel)
+
+          # 3a. susfs_selinux_inode_setxattr (active NETLINK_SELINUX setxattr hook under CONFIG_KSU_SUSFS)
+          anchor_susfs_xattr = "rc = susfs_security_context_to_sid(value, size, &newsid,"
+          if src_h.count(anchor_susfs_xattr) != 1:
+              print(f"ERROR: expected 1 occurrence of '{anchor_susfs_xattr}' in hooks.c, found {src_h.count(anchor_susfs_xattr)}", file=sys.stderr)
+              sys.exit(1)
+          if 'adbroot_susfs_setxattr_guard' not in src_h:
+              guard_sx = (
+                  '/* adbroot_susfs_setxattr_guard */\n'
+                  '\tif (in_task() && current_uid().val >= 10000 &&\n'
+                  '\t    value && size >= 7 &&\n'
+                  '\t    strnstr((const char *)value, "adbroot", size))\n'
+                  '\t\treturn -EINVAL;\n\n\t'
+                  + anchor_susfs_xattr
+              )
+              src_h = src_h.replace(anchor_susfs_xattr, guard_sx, 1)
+              print("[OK] Patched susfs_selinux_inode_setxattr in security/selinux/hooks.c")
+
+          # 3b. susfs_selinux_setprocattr (active /proc/self/attr/current hook under CONFIG_KSU_SUSFS)
+          anchor_susfs_procattr = "error = susfs_security_context_to_sid(value, size,"
+          if src_h.count(anchor_susfs_procattr) != 1:
+              print(f"ERROR: expected 1 occurrence of '{anchor_susfs_procattr}' in hooks.c, found {src_h.count(anchor_susfs_procattr)}", file=sys.stderr)
+              sys.exit(1)
+          if 'adbroot_susfs_setprocattr_guard' not in src_h:
+              guard_sp = (
+                  '/* adbroot_susfs_setprocattr_guard */\n'
+                  '\t\tif (in_task() && current_uid().val >= 10000 &&\n'
+                  '\t\t    value && size >= 7 &&\n'
+                  '\t\t    strnstr((const char *)value, "adbroot", size))\n'
+                  '\t\t\treturn -EINVAL;\n\n\t\t'
+                  + anchor_susfs_procattr
+              )
+              src_h = src_h.replace(anchor_susfs_procattr, guard_sp, 1)
+              print("[OK] Patched susfs_selinux_setprocattr in security/selinux/hooks.c")
+
+          # 3c. selinux_inode_setxattr (stock fallback when ksu_selinux_hide_running == false)
           m_sx = re.search(
               r'static\s+int\s+selinux_inode_setxattr\s*\([^)]*\bconst\s+char\s*\*\s*(\w+)\s*,\s*const\s+void\s*\*\s*(\w+)\s*,\s*size_t\s+(\w+)[^)]*\)\s*\{',
               src_h,
@@ -193,8 +206,7 @@ jobs:
                   print("[OK] Patched selinux_inode_setxattr in security/selinux/hooks.c")
           p_hooks.write_text(src_h)
 
-          # 4. Patch KernelSU-Next selinux_hide*.c (wrapper around security_context_to_sid_with_policy
-          #    so it ALWAYS runs first, avoiding dead-code insertion after an inner `return -EINVAL;`)
+          # 4. Patch KernelSU-Next selinux_hide*.c (wrapper around security_context_to_sid_with_policy)
           candidates = sorted(
               set(
                   p.resolve()
@@ -214,7 +226,6 @@ jobs:
                   continue
               src3 = ensure_includes(src3, ["linux/cred.h", "linux/preempt.h"])
 
-              # Match full definition of security_context_to_sid_with_policy(...)
               fn_pat = re.compile(
                   r'((?:static\s+)?int\s+)(security_context_to_sid_with_policy)\s*\(([^)]+)\)\s*\{',
                   re.S,
@@ -230,12 +241,11 @@ jobs:
 
               prefix = fm.group(1)
               params_raw = fm.group(3)
-              # Parse parameter names & find (const char *ctx, len)
               param_list = [x.strip() for x in params_raw.split(",") if x.strip()]
               arg_names = []
               ctx_var = None
               len_var = None
-              for idx, param in enumerate(param_list):
+              for param in param_list:
                   nm = re.search(r'(\w+)\s*$', param)
                   if not nm:
                       print(f"ERROR: cannot parse param '{param}' in {p3}", file=sys.stderr)
@@ -251,7 +261,6 @@ jobs:
                   print(f"ERROR: could not identify ctx/len params in {params_raw}", file=sys.stderr)
                   sys.exit(1)
 
-              # Find the matching closing brace of security_context_to_sid_with_policy
               depth = 1
               pos = fm.end()
               while pos < len(src3) and depth > 0:
@@ -288,9 +297,13 @@ jobs:
               print("ERROR: failed to patch any selinux_hide*.c file", file=sys.stderr)
               sys.exit(1)
           EOF
-          echo "=== VERIFY ADBROOT PATCH DIFF ==="
-          git diff -- security/selinux/ || true
-          grep -n -C 6 'adbroot' drivers/kernelsu/feature/selinux_hide*.c KernelSU-Next/kernel/feature/selinux_hide*.c 2>/dev/null || true
+          echo "=== VERIFY ADBROOT PATCHES ==="
+          grep -n -C 4 'adbroot' \
+            security/selinux/selinuxfs.c \
+            security/selinux/ss/services.c \
+            security/selinux/hooks.c \
+            drivers/kernelsu/feature/selinux_hide*.c \
+            KernelSU-Next/kernel/feature/selinux_hide*.c 2>/dev/null || true
 
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
         working-directory: kernel
