@@ -149,7 +149,7 @@ jobs:
             grep -n -E "error:|No rule to make target|undefined reference|fatal error|Inconsistent kallsyms" build.log | tail -n 60 || true
             exit 1
           fi
-          ls -lh out/arch/arm64/boot/Image
+          ls -lh out/arch/arm64/boot/Image out/vmlinux.symvers
 
       - name: Dong goi AnyKernel3.zip
         run: |
@@ -176,8 +176,10 @@ jobs:
           EOF
           cd ak3 && zip -r9 "../PhoenyxCore-6.6.166-cupid-AK3.zip" . -x '*.git*' 'README.md'
 
-      - name: Xuat file AnyKernel3.zip
+      - name: Xuat file AnyKernel3.zip va vmlinux.symvers
         uses: actions/upload-artifact@v4
         with:
           name: PhoenyxCore-6.6.166-cupid-AK3
-          path: PhoenyxCore-6.6.166-cupid-AK3.zip
+          path: |
+            PhoenyxCore-6.6.166-cupid-AK3.zip
+            kernel/out/vmlinux.symvers
