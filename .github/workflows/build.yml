@@ -181,6 +181,29 @@ jobs:
               src_h = src_h.replace(anchor_susfs_procattr, guard_sp, 1)
               print("[OK] Patched susfs_selinux_setprocattr in security/selinux/hooks.c")
 
+          # 3b-timing. Normalize leading-newline invalid-context path in susfs_selinux_setprocattr
+          # so A (invalid type) is never slower than B (leading '\n') on app_zygote attr/current timing
+          sp_pos = src_h.find(anchor_susfs_procattr)
+          timing_anchor = "\t\tif (error)\n\t\t\treturn error;\n\t}\n\n\tnew = prepare_creds();"
+          t_idx = src_h.find(timing_anchor, sp_pos, sp_pos + 2000)
+          if t_idx == -1:
+              print("ERROR: susfs_selinux_setprocattr prepare_creds anchor not found in hooks.c", file=sys.stderr)
+              sys.exit(1)
+          if 'adbroot_susfs_procattr_timing_balance' not in src_h:
+              timing_patch = (
+                  "\t\tif (error)\n"
+                  "\t\t\treturn error;\n"
+                  "\t} else if (size && str[0] == '\\n') {\n"
+                  "\t\t/* adbroot_susfs_procattr_timing_balance */\n"
+                  "\t\tu32 dummy_sid = 0;\n\n"
+                  "\t\t(void)susfs_security_context_to_sid(value, size,\n"
+                  "\t\t\t\t\t\t    &dummy_sid, GFP_KERNEL);\n"
+                  "\t}\n\n"
+                  "\tnew = prepare_creds();"
+              )
+              src_h = src_h[:t_idx] + timing_patch + src_h[t_idx + len(timing_anchor):]
+              print("[OK] Balanced leading-newline timing in susfs_selinux_setprocattr")
+
           # 3c. selinux_inode_setxattr (stock fallback when ksu_selinux_hide_running == false)
           m_sx = re.search(
               r'static\s+int\s+selinux_inode_setxattr\s*\([^)]*\bconst\s+char\s*\*\s*(\w+)\s*,\s*const\s+void\s*\*\s*(\w+)\s*,\s*size_t\s+(\w+)[^)]*\)\s*\{',
