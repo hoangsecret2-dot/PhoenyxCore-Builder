@@ -19,6 +19,11 @@ on:
         description: 'Branch cua simonpunk/susfs4ksu'
         default: 'gki-android15-6.6'
         required: true
+      skip_ksu_susfs:
+        description: 'Tick = build Image thuan (khong KSU/SuSFS) de test boot bang fastboot boot'
+        type: boolean
+        default: false
+        required: false
 
 jobs:
   build:
@@ -65,6 +70,7 @@ jobs:
             "https://github.com/${{ inputs.kernel_repo }}.git" kernel
 
       - name: Tich hop KernelSU-Next + SuSFS4KSU (gki-android15-6.6)
+        if: ${{ !inputs.skip_ksu_susfs }}
         run: |
           set -e
           git clone --depth=1 -b "${{ inputs.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
@@ -112,11 +118,17 @@ jobs:
           scripts/config --file out/.config --disable MODULE_SIG_PROTECT
           scripts/config --file out/.config --disable TRIM_UNUSED_KSYMS
           scripts/config --file out/.config --set-str UNUSED_KSYMS_WHITELIST ""
+          if [ "${{ inputs.skip_ksu_susfs }}" = "true" ]; then
+            scripts/config --file out/.config --disable KSU
+            scripts/config --file out/.config --disable KSU_SUSFS
+          fi
           make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             LOCALVERSION="${{ inputs.localversion }}" olddefconfig
           echo "=== KERNEL RELEASE ==="
           make -s O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             LOCALVERSION="${{ inputs.localversion }}" kernelrelease
+          echo "=== CFI & LTO CHECK ==="
+          grep -E "^CONFIG_(CFI_CLANG|LTO_|MODVERSIONS|SHADOW_CALL_STACK|KSU)" out/.config || true
           if ! make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             KCFLAGS="-Wno-error" \
             LOCALVERSION="${{ inputs.localversion }}" Image 2>&1 | tee build.log; then
@@ -124,6 +136,7 @@ jobs:
             grep -n -E "error:|No rule to make target|undefined reference|fatal error" build.log | tail -n 60 || true
             exit 1
           fi
+          ls -lh out/arch/arm64/boot/Image
 
       - name: Dong goi AnyKernel3.zip
         run: |
