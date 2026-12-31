@@ -119,6 +119,7 @@ jobs:
           scripts/config --file out/.config --disable MODULE_SIG_PROTECT
           scripts/config --file out/.config --disable TRIM_UNUSED_KSYMS
           scripts/config --file out/.config --set-str UNUSED_KSYMS_WHITELIST ""
+          scripts/config --file out/.config --enable CFI_PERMISSIVE
           if [ "${{ inputs.skip_ksu_susfs }}" = "true" ]; then
             scripts/config --file out/.config --disable KSU
             scripts/config --file out/.config --disable KSU_SUSFS
@@ -129,7 +130,7 @@ jobs:
           make -s O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             LOCALVERSION="${{ inputs.localversion }}" kernelrelease
           echo "=== BTF / CFI / LTO CHECK ==="
-          grep -E "^CONFIG_(DEBUG_INFO_BTF|CFI_CLANG|LTO_|MODVERSIONS|SHADOW_CALL_STACK|KASAN_HW_TAGS|KSU)" out/.config || true
+          grep -E "^CONFIG_(DEBUG_INFO_BTF|CFI_|LTO_|MODVERSIONS|SHADOW_CALL_STACK|KASAN_HW_TAGS|KSU)" out/.config || true
           echo "=== CONFIG DIFF (phoenyx.config -> out/.config) ==="
           ./scripts/diffconfig ../phoenyx.config out/.config || true
 
