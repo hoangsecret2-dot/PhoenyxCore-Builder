@@ -515,11 +515,81 @@ jobs:
               src_b = src_b[:ins_rl] + scrub_rl + src_b[ins_rl:]
               p_base.write_text(src_b)
               print("[OK] Patched do_proc_readlink in fs/proc/base.c")
+
+          # 4. Patch fs/readdir.c: hide LineageFrameworksOverlay.apk from getdents/getdents64 (exempt app_zygote)
+          p_rd = Path("fs/readdir.c")
+          src_r = ensure_includes(p_rd.read_text(), ["linux/cred.h", "linux/preempt.h", "linux/security.h", "linux/string.h"])
+          if "is_lineage_overlay_dir_hidden" not in src_r:
+              rd_helper = (
+                  "\nstatic bool is_lineage_overlay_dir_hidden(const char *name, int namlen)\n"
+                  "{\n"
+                  "\tu32 sid = 0;\n"
+                  "\tchar *ctx = NULL;\n"
+                  "\tu32 ctx_len = 0;\n"
+                  "\tbool is_app_zygote = false;\n\n"
+                  "\tif (namlen != 28 || !name || memcmp(name, \"LineageFrameworksOverlay.apk\", 28) != 0)\n"
+                  "\t\treturn false;\n"
+                  "\tif (!in_task() || current_uid().val < 10000)\n"
+                  "\t\treturn false;\n"
+                  "\tif (strstr(current->comm, \"zygote\") ||\n"
+                  "\t    (current->group_leader && strstr(current->group_leader->comm, \"zygote\")))\n"
+                  "\t\treturn false;\n"
+                  "\tsecurity_current_getsecid_subj(&sid);\n"
+                  "\tif (sid && security_secid_to_secctx(sid, &ctx, &ctx_len) == 0 && ctx) {\n"
+                  "\t\tif (strnstr(ctx, \":app_zygote:\", ctx_len))\n"
+                  "\t\t\tis_app_zygote = true;\n"
+                  "\t\tsecurity_release_secctx(ctx, ctx_len);\n"
+                  "\t}\n"
+                  "\treturn !is_app_zygote;\n"
+                  "}\n\n"
+              )
+              m_first = re.search(
+                  r'static\s+(bool|int)\s+(filldir64|filldir)\s*\(',
+                  src_r,
+              )
+              if not m_first:
+                  print("ERROR: filldir/filldir64 not found in fs/readdir.c", file=sys.stderr)
+                  sys.exit(1)
+              src_r = src_r[:m_first.start()] + rd_helper + src_r[m_first.start():]
+
+              patched_rd = 0
+              for fn_name in ("filldir", "filldir64", "compat_filldir"):
+                  pat = re.compile(
+                      r'(static\s+(bool|int)\s+' + fn_name + r'\s*\([^)]*\bconst\s+char\s*\*\s*(\w+)\s*,\s*int\s+(\w+)[^)]*\)\s*\{)',
+                      re.S,
+                  )
+                  m_fn = pat.search(src_r)
+                  if not m_fn:
+                      continue
+                  ret_type = m_fn.group(2)
+                  name_v = m_fn.group(3)
+                  len_v = m_fn.group(4)
+                  skip_ret = "true" if ret_type == "bool" else "0"
+                  # Insert right before first non-declaration statement or via verify_dirent_name anchor
+                  body = src_r[m_fn.end():m_fn.end() + 1200]
+                  m_vdn = re.search(r'(\tif\s*\(\s*!verify_dirent_name\s*\([^;]+;\s*\n(?:\s*return[^;]+;\s*\n)?)', body)
+                  if m_vdn:
+                      ins_pos = m_fn.end() + m_vdn.start(1)
+                  else:
+                      # Fallback: insert right after opening brace (C99/GNU11 allows mixed declarations)
+                      ins_pos = m_fn.end()
+                  guard = (
+                      f"\n\tif (is_lineage_overlay_dir_hidden({name_v}, {len_v}))\n"
+                      f"\t\treturn {skip_ret};\n"
+                  )
+                  src_r = src_r[:ins_pos] + guard + src_r[ins_pos:]
+                  patched_rd += 1
+                  print(f"[OK] Patched {fn_name} in fs/readdir.c (ret={ret_type}, name={name_v}, len={len_v})")
+              if patched_rd == 0:
+                  print("ERROR: failed to patch any filldir* in fs/readdir.c", file=sys.stderr)
+                  sys.exit(1)
+              p_rd.write_text(src_r)
           EOF
           echo "=== VERIFY LINEAGE OVERLAY + PROCFS PATCHES ==="
           grep -n -C 3 'is_lineage_overlay_hidden_for_current' fs/namei.c || true
           grep -n -C 3 'lineage_procfs_seq_scrub' fs/seq_file.c || true
           grep -n -C 3 'lineage_procfs_readlink_scrub' fs/proc/base.c || true
+          grep -n -C 3 'is_lineage_overlay_dir_hidden' fs/readdir.c || true
 
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
         working-directory: kernel
