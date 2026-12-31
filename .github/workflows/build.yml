@@ -3,8 +3,12 @@ name: Build PhoenyxCore 6.6.166 (cupid)
 on:
   workflow_dispatch:
     inputs:
+      kernel_repo:
+        description: 'Repo kernel (mac dinh cua Joshaby, hoac doi sang hoangsecret2-dot/android_kernel_xiaomi_sm8450)'
+        default: 'Joshabys-Xiaomi-12-Org/android_kernel_xiaomi_sm8450'
+        required: true
       kernel_branch:
-        description: 'Branch cua Joshabys-Xiaomi-12-Org/android_kernel_xiaomi_sm8450'
+        description: 'Branch cua repo kernel'
         default: 'lineage-24.0-6.6'
         required: true
       localversion:
@@ -58,7 +62,7 @@ jobs:
       - name: Clone kernel PhoenyxCore 6.6
         run: |
           git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
-            https://github.com/Joshabys-Xiaomi-12-Org/android_kernel_xiaomi_sm8450.git kernel
+            "https://github.com/${{ inputs.kernel_repo }}.git" kernel
 
       - name: Tich hop KernelSU-Next + SuSFS4KSU (gki-android15-6.6)
         run: |
@@ -70,6 +74,26 @@ jobs:
           patch -p1 --fuzz=3 < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch
           rm -rf KernelSU-Next KernelSU drivers/kernelsu
           curl -fsSL "https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
+
+      - name: Patch bypass modversions CRC cho vendor_dlkm goc
+        working-directory: kernel
+        run: |
+          set -e
+          python3 - << 'PYEOF'
+          path = "kernel/module/version.c"
+          with open(path, "r") as f:
+              src = f.read()
+          marker = "disagrees about version of symbol"
+          idx = src.find(marker)
+          assert idx != -1, "Marker not found in kernel/module/version.c"
+          ret_idx = src.find("return 0;", idx)
+          assert ret_idx != -1 and ret_idx - idx < 200, "return 0 not found after marker"
+          src = src[:ret_idx] + "return 1; /* bypass modversions CRC mismatch for stock vendor_dlkm */" + src[ret_idx + len("return 0;"):]
+          with open(path, "w") as f:
+              f.write(src)
+          print("Patched kernel/module/version.c successfully")
+          PYEOF
+          grep -n -A 4 "disagrees about version of symbol" kernel/module/version.c
 
       - name: Bien dich Kernel Image
         working-directory: kernel
@@ -84,6 +108,7 @@ jobs:
           scripts/config --file out/.config --set-str LOCALVERSION ""
           scripts/config --file out/.config --disable LOCALVERSION_AUTO
           scripts/config --file out/.config --disable WERROR
+          scripts/config --file out/.config --disable MODULE_SIG_FORCE
           scripts/config --file out/.config --disable MODULE_SIG_PROTECT
           scripts/config --file out/.config --disable TRIM_UNUSED_KSYMS
           scripts/config --file out/.config --set-str UNUSED_KSYMS_WHITELIST ""
@@ -115,10 +140,10 @@ jobs:
           do.cleanuponabort=0
           supported.versions=
           '; }
-          block=boot;
-          is_slot_device=1;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
           . tools/ak3-core.sh;
           split_boot;
           flash_boot;
