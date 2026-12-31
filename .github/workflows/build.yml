@@ -88,25 +88,56 @@ jobs:
         run: |
           python3 - << 'EOF'
           from pathlib import Path
-          import sys
+          import re, sys
 
-          p = Path("security/selinux/selinuxfs.c")
-          src = p.read_text()
-          anchor = "rv = write_op[ino](file, data, size);"
-          if anchor not in src:
+          p1 = Path("security/selinux/selinuxfs.c")
+          src1 = p1.read_text()
+          anchor1 = "rv = write_op[ino](file, data, size);"
+          if anchor1 not in src1:
               print("ERROR: anchor not found in selinuxfs.c", file=sys.stderr)
               sys.exit(1)
 
-          patch = (
-              'if ((ino == SEL_CONTEXT || ino == SEL_ACCESS) &&\n'
-              '\t    current_uid().val >= 10000 &&\n'
-              '\t    strstr(data, "adbroot"))\n'
-              '\t\treturn -EINVAL;\n\n\t'
-              + anchor
-          )
-          if 'strstr(data, "adbroot")' not in src:
-              p.write_text(src.replace(anchor, patch, 1))
+          if 'strstr(data, "adbroot")' not in src1:
+              patch1 = (
+                  'if ((ino == SEL_CONTEXT || ino == SEL_ACCESS) &&\n'
+                  '\t    current_uid().val >= 10000 &&\n'
+                  '\t    strstr(data, "adbroot"))\n'
+                  '\t\treturn -EINVAL;\n\n\t'
+                  + anchor1
+              )
+              p1.write_text(src1.replace(anchor1, patch1, 1))
               print("Patched security/selinux/selinuxfs.c successfully")
+
+          p2 = Path("security/selinux/ss/services.c")
+          src2 = p2.read_text()
+          if "#include <linux/cred.h>" not in src2:
+              src2 = src2.replace("#include <linux/sched.h>", "#include <linux/sched.h>\n#include <linux/cred.h>", 1)
+          if "#include <linux/preempt.h>" not in src2:
+              src2 = src2.replace("#include <linux/sched.h>", "#include <linux/sched.h>\n#include <linux/preempt.h>", 1)
+
+          fn_idx = src2.find("static int security_context_to_sid_core(")
+          if fn_idx == -1:
+              print("ERROR: security_context_to_sid_core not found in services.c", file=sys.stderr)
+              sys.exit(1)
+
+          m = re.search(r'(if\s*\(\s*!scontext_len\s*\)\s*\n\s*return\s+-EINVAL;)', src2[fn_idx:])
+          if not m:
+              print("ERROR: scontext_len anchor not found in services.c", file=sys.stderr)
+              sys.exit(1)
+
+          if 'strnstr(scontext, "adbroot", scontext_len)' not in src2:
+              start = fn_idx + m.start(1)
+              end = fn_idx + m.end(1)
+              patch2 = (
+                  m.group(1)
+                  + '\n\n\tif (in_task() && current_uid().val >= 10000 &&\n'
+                  '\t    scontext && scontext_len >= 7 &&\n'
+                  '\t    strnstr(scontext, "adbroot", scontext_len))\n'
+                  '\t\treturn -EINVAL;'
+              )
+              src2 = src2[:start] + patch2 + src2[end:]
+              p2.write_text(src2)
+              print("Patched security/selinux/ss/services.c successfully")
           EOF
 
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
