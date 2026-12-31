@@ -20,7 +20,7 @@ on:
         default: 'gki-android15-6.6'
         required: true
       skip_ksu_susfs:
-        description: 'Tick = build Image thuan (khong KSU/SuSFS) de test boot bang fastboot boot'
+        description: 'Tick = build Image thuan (khong KSU/SuSFS) de test boot'
         type: boolean
         default: false
         required: false
@@ -32,11 +32,12 @@ jobs:
       - name: Checkout Builder Repo
         uses: actions/checkout@v4
 
-      - name: Cai goi phu thuoc
+      - name: Cai goi phu thuoc (bao gom dwarves/pahole cho BTF)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y bc bison build-essential ccache curl flex git \
-            libelf-dev libncurses-dev libssl-dev patch python3 tar xz-utils zip zstd
+          sudo apt-get install -y bc bison build-essential ccache curl dwarves flex git \
+            libelf-dev libncurses-dev libssl-dev libzstd-dev patch python3 tar xz-utils zip zstd
+          pahole --version
 
       - name: Tai Greenforce (Cirrus) Clang 24 moi nhat
         env:
@@ -127,8 +128,10 @@ jobs:
           echo "=== KERNEL RELEASE ==="
           make -s O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             LOCALVERSION="${{ inputs.localversion }}" kernelrelease
-          echo "=== CFI & LTO CHECK ==="
-          grep -E "^CONFIG_(CFI_CLANG|LTO_|MODVERSIONS|SHADOW_CALL_STACK|KSU)" out/.config || true
+          echo "=== BTF / CFI / LTO CHECK ==="
+          grep -E "^CONFIG_(DEBUG_INFO_BTF|CFI_CLANG|LTO_|MODVERSIONS|SHADOW_CALL_STACK|KASAN_HW_TAGS|KSU)" out/.config || true
+          echo "=== CONFIG DIFF (phoenyx.config -> out/.config) ==="
+          ./scripts/diffconfig ../phoenyx.config out/.config || true
           if ! make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             KCFLAGS="-Wno-error" \
             LOCALVERSION="${{ inputs.localversion }}" Image 2>&1 | tee build.log; then
