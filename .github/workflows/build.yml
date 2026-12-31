@@ -82,26 +82,6 @@ jobs:
           rm -rf KernelSU-Next KernelSU drivers/kernelsu
           curl -fsSL "https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
 
-      - name: Patch bypass modversions CRC cho vendor_dlkm goc
-        working-directory: kernel
-        run: |
-          set -e
-          python3 - << 'PYEOF'
-          path = "kernel/module/version.c"
-          with open(path, "r") as f:
-              src = f.read()
-          marker = "disagrees about version of symbol"
-          idx = src.find(marker)
-          assert idx != -1, "Marker not found in kernel/module/version.c"
-          ret_idx = src.find("return 0;", idx)
-          assert ret_idx != -1 and ret_idx - idx < 200, "return 0 not found after marker"
-          src = src[:ret_idx] + "return 1; /* bypass modversions CRC mismatch for stock vendor_dlkm */" + src[ret_idx + len("return 0;"):]
-          with open(path, "w") as f:
-              f.write(src)
-          print("Patched kernel/module/version.c successfully")
-          PYEOF
-          grep -n -A 4 "disagrees about version of symbol" kernel/module/version.c
-
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
         working-directory: kernel
         run: |
@@ -119,7 +99,6 @@ jobs:
           scripts/config --file out/.config --disable MODULE_SIG_PROTECT
           scripts/config --file out/.config --disable TRIM_UNUSED_KSYMS
           scripts/config --file out/.config --set-str UNUSED_KSYMS_WHITELIST ""
-          scripts/config --file out/.config --enable CFI_PERMISSIVE
           if [ "${{ inputs.skip_ksu_susfs }}" = "true" ]; then
             scripts/config --file out/.config --disable KSU
             scripts/config --file out/.config --disable KSU_SUSFS
