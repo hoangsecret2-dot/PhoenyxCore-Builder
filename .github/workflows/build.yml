@@ -102,10 +102,10 @@ jobs:
           PYEOF
           grep -n -A 4 "disagrees about version of symbol" kernel/module/version.c
 
-      - name: Bien dich Kernel Image
+      - name: Cau hinh kernel va kiem tra CONFIG DIFF
         working-directory: kernel
         run: |
-          set -o pipefail
+          set -e
           export PATH="${{ env.CLANG_BIN }}:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
@@ -132,11 +132,20 @@ jobs:
           grep -E "^CONFIG_(DEBUG_INFO_BTF|CFI_CLANG|LTO_|MODVERSIONS|SHADOW_CALL_STACK|KASAN_HW_TAGS|KSU)" out/.config || true
           echo "=== CONFIG DIFF (phoenyx.config -> out/.config) ==="
           ./scripts/diffconfig ../phoenyx.config out/.config || true
+
+      - name: Bien dich Kernel Image
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          export PATH="${{ env.CLANG_BIN }}:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
           if ! make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            KALLSYMS_EXTRA_PASS=1 \
             KCFLAGS="-Wno-error" \
             LOCALVERSION="${{ inputs.localversion }}" Image 2>&1 | tee build.log; then
             echo "=== ERROR SUMMARY ==="
-            grep -n -E "error:|No rule to make target|undefined reference|fatal error" build.log | tail -n 60 || true
+            grep -n -E "error:|No rule to make target|undefined reference|fatal error|Inconsistent kallsyms" build.log | tail -n 60 || true
             exit 1
           fi
           ls -lh out/arch/arm64/boot/Image
