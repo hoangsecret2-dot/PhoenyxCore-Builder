@@ -90,13 +90,13 @@ jobs:
           from pathlib import Path
           import re, sys
 
+          # 1. Patch security/selinux/selinuxfs.c
           p1 = Path("security/selinux/selinuxfs.c")
           src1 = p1.read_text()
           anchor1 = "rv = write_op[ino](file, data, size);"
           if anchor1 not in src1:
               print("ERROR: anchor not found in selinuxfs.c", file=sys.stderr)
               sys.exit(1)
-
           if 'strstr(data, "adbroot")' not in src1:
               patch1 = (
                   'if ((ino == SEL_CONTEXT || ino == SEL_ACCESS) &&\n'
@@ -108,23 +108,21 @@ jobs:
               p1.write_text(src1.replace(anchor1, patch1, 1))
               print("Patched security/selinux/selinuxfs.c successfully")
 
+          # 2. Patch security/selinux/ss/services.c
           p2 = Path("security/selinux/ss/services.c")
           src2 = p2.read_text()
           if "#include <linux/cred.h>" not in src2:
               src2 = src2.replace("#include <linux/sched.h>", "#include <linux/sched.h>\n#include <linux/cred.h>", 1)
           if "#include <linux/preempt.h>" not in src2:
               src2 = src2.replace("#include <linux/sched.h>", "#include <linux/sched.h>\n#include <linux/preempt.h>", 1)
-
           fn_idx = src2.find("static int security_context_to_sid_core(")
           if fn_idx == -1:
               print("ERROR: security_context_to_sid_core not found in services.c", file=sys.stderr)
               sys.exit(1)
-
           m = re.search(r'(if\s*\(\s*!scontext_len\s*\)\s*\n\s*return\s+-EINVAL;)', src2[fn_idx:])
           if not m:
               print("ERROR: scontext_len anchor not found in services.c", file=sys.stderr)
               sys.exit(1)
-
           if 'strnstr(scontext, "adbroot", scontext_len)' not in src2:
               start = fn_idx + m.start(1)
               end = fn_idx + m.end(1)
@@ -138,6 +136,52 @@ jobs:
               src2 = src2[:start] + patch2 + src2[end:]
               p2.write_text(src2)
               print("Patched security/selinux/ss/services.c successfully")
+
+          # 3. Patch KernelSU-Next selinux_hide.c (backup_sepolicy parser bypasses services.c!)
+          candidates = list(Path("drivers/kernelsu").rglob("selinux_hide.c")) + list(Path("KernelSU-Next").rglob("selinux_hide.c"))
+          if not candidates:
+              print("ERROR: selinux_hide.c not found under drivers/kernelsu or KernelSU-Next", file=sys.stderr)
+              sys.exit(1)
+          p3 = candidates[0].resolve()
+          src3 = p3.read_text()
+          if "#include <linux/preempt.h>" not in src3:
+              src3 = "#include <linux/preempt.h>\n" + src3
+
+          fn_pat = re.compile(
+              r'security_context_to_sid_with_policy\s*\(([^)]*const\s+char\s*\*\s*(\w+)\s*,\s*(?:u32|size_t|unsigned\s+int|int)\s+(\w+)[^)]*)\)\s*\{',
+              re.S,
+          )
+          fm = fn_pat.search(src3)
+          if not fm:
+              print("ERROR: security_context_to_sid_with_policy definition not found in", p3, file=sys.stderr)
+              for line in src3.splitlines():
+                  if "context_to_sid" in line or "string_to_context" in line:
+                      print("  HINT:", line, file=sys.stderr)
+              sys.exit(1)
+
+          ctx_var, len_var = fm.group(2), fm.group(3)
+          body_start = fm.end()
+          einval_m = re.search(r'(if\s*\([^;\n]*!' + re.escape(len_var) + r'[^;\n]*\)\s*\n?\s*return\s+-EINVAL;)', src3[body_start:body_start + 1200])
+          if not einval_m:
+              einval_m = re.search(r'(return\s+-EINVAL;)', src3[body_start:body_start + 1200])
+          if not einval_m:
+              print("ERROR: no EINVAL anchor found inside security_context_to_sid_with_policy", file=sys.stderr)
+              sys.exit(1)
+
+          marker = f'strnstr({ctx_var}, "adbroot", {len_var})'
+          if marker not in src3:
+              ins_start = body_start + einval_m.start(1)
+              ins_end = body_start + einval_m.end(1)
+              patch3 = (
+                  einval_m.group(1)
+                  + f'\n\n\tif (in_task() && current_uid().val >= 10000 &&\n'
+                  f'\t    {ctx_var} && {len_var} >= 7 &&\n'
+                  f'\t    strnstr({ctx_var}, "adbroot", {len_var}))\n'
+                  f'\t\treturn -EINVAL;'
+              )
+              src3 = src3[:ins_start] + patch3 + src3[ins_end:]
+              p3.write_text(src3)
+              print(f"Patched {p3} (ctx={ctx_var}, len={len_var}) successfully")
           EOF
 
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
