@@ -718,7 +718,8 @@ jobs:
 
               bt_body = src_bd[m_bt.end():pos]
 
-              # 5a. Locate t->buffer = binder_alloc_new_buf(&target_proc->alloc, tr->data_size,
+              # 5a. Declare locals at top of binder_transaction and locate binder_alloc_new_buf
+              bt_body = "\n\tvoid *filtered_buf = NULL;\n\tbinder_size_t filtered_data_size;\n" + bt_body
               m_alloc = re.search(
                   r'([ \t]*t->buffer\s*=\s*binder_alloc_new_buf\s*\(\s*&target_proc->alloc\s*,\s*)tr->data_size(\s*,)',
                   bt_body,
@@ -727,8 +728,7 @@ jobs:
                   print("ERROR: binder_alloc_new_buf anchor not found in binder_transaction", file=sys.stderr)
                   sys.exit(1)
               pre_alloc = (
-                  "\tvoid *filtered_buf = NULL;\n"
-                  "\tbinder_size_t filtered_data_size = tr->data_size;\n\n"
+                  "\tfiltered_data_size = tr->data_size;\n"
                   "\tif (reply && tr->offsets_size == 0 && extra_buffers_size == 0 &&\n"
                   "\t    tr->data_size >= 2048 && tr->data_size <= 262144 &&\n"
                   "\t    proc->tsk && strcmp(proc->tsk->comm, \"servicemanager\") == 0 &&\n"
@@ -746,7 +746,7 @@ jobs:
                   + bt_body[m_alloc.end():]
               )
 
-              # 5b. Free filtered_buf if IS_ERR(t->buffer)
+              # 5b. Free filtered_buf if IS_ERR(t->buffer) or on err_copy_data_failed
               m_iserr = re.search(r'(if\s*\(\s*IS_ERR\s*\(\s*t->buffer\s*\)\s*\)\s*\{)', bt_body)
               if not m_iserr:
                   print("ERROR: IS_ERR(t->buffer) anchor not found in binder_transaction", file=sys.stderr)
@@ -756,15 +756,28 @@ jobs:
                   + "\n\t\tkvfree(filtered_buf);\n\t\tfiltered_buf = NULL;"
                   + bt_body[m_iserr.end():]
               )
+              m_err_cp = re.search(r'(err_copy_data_failed\s*:)', bt_body)
+              if m_err_cp:
+                  bt_body = (
+                      bt_body[:m_err_cp.end()]
+                      + "\n\tkvfree(filtered_buf);\n\tfiltered_buf = NULL;"
+                      + bt_body[m_err_cp.end():]
+                  )
 
-              # 5c. Replace first binder_alloc_copy_user_to_buffer (buffer offset 0, tr->data_size)
+              # 5c. Replace final payload copy (Linux 6.6 user_offset form, or legacy offset 0 form)
               m_copy = re.search(
-                  r'([ \t]*)if\s*\(\s*binder_alloc_copy_user_to_buffer\s*\(\s*&target_proc->alloc\s*,\s*t->buffer\s*,\s*0\s*,[^;]*?tr->data_size\s*\)\s*\)',
+                  r'([ \t]*)if\s*\(\s*binder_alloc_copy_user_to_buffer\s*\(\s*&target_proc->alloc\s*,\s*t->buffer\s*,\s*user_offset\s*,[^;]*?tr->data_size\s*-\s*user_offset\s*\)\s*\)',
                   bt_body,
                   re.S,
               )
               if not m_copy:
-                  print("ERROR: binder_alloc_copy_user_to_buffer(0, tr->data_size) anchor not found", file=sys.stderr)
+                  m_copy = re.search(
+                      r'([ \t]*)if\s*\(\s*binder_alloc_copy_user_to_buffer\s*\(\s*&target_proc->alloc\s*,\s*t->buffer\s*,\s*0\s*,[^;]*?tr->data_size\s*\)\s*\)',
+                      bt_body,
+                      re.S,
+                  )
+              if not m_copy:
+                  print("ERROR: binder_alloc_copy_user_to_buffer payload anchor not found", file=sys.stderr)
                   sys.exit(1)
               ind = m_copy.group(1)
               copy_repl = (
