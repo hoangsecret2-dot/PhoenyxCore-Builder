@@ -584,12 +584,221 @@ jobs:
                   print("ERROR: failed to patch any filldir* in fs/readdir.c", file=sys.stderr)
                   sys.exit(1)
               p_rd.write_text(src_r)
+
+          # 5. Patch drivers/android/binder.c: filter LineageOS services from servicemanager listServices BC_REPLY for uid >= 10000
+          p_bd = Path("drivers/android/binder.c")
+          src_bd = ensure_includes(p_bd.read_text(), ["linux/mm.h", "linux/uaccess.h", "linux/string.h"])
+          if "binder_filter_lineage_services" not in src_bd:
+              bd_helper = (
+                  "\nstatic bool utf16le_contains_lineage_ci(const u16 *s, s32 len)\n"
+                  "{\n"
+                  "\tstatic const char needle[7] = \"lineage\";\n"
+                  "\ts32 i, j;\n\n"
+                  "\tif (len < 7)\n"
+                  "\t\treturn false;\n"
+                  "\tfor (i = 0; i <= len - 7; i++) {\n"
+                  "\t\tfor (j = 0; j < 7; j++) {\n"
+                  "\t\t\tu16 ch = le16_to_cpu(s[i + j]);\n"
+                  "\t\t\tif (ch >= 'A' && ch <= 'Z')\n"
+                  "\t\t\t\tch += ('a' - 'A');\n"
+                  "\t\t\tif (ch != (u16)needle[j])\n"
+                  "\t\t\t\tbreak;\n"
+                  "\t\t}\n"
+                  "\t\tif (j == 7)\n"
+                  "\t\t\treturn true;\n"
+                  "\t}\n"
+                  "\treturn false;\n"
+                  "}\n\n"
+                  "static void *binder_filter_lineage_services(const void __user *ubuf,\n"
+                  "\t\t\t\t\t    binder_size_t data_size,\n"
+                  "\t\t\t\t\t    binder_size_t *out_size)\n"
+                  "{\n"
+                  "\tu8 *src, *dst;\n"
+                  "\ts32 exc, count, i, kept = 0;\n"
+                  "\tsize_t off = 8, woff = 8;\n"
+                  "\tbool dropped_any = false;\n\n"
+                  "\tif (data_size < 16 || data_size > 262144 || (data_size & 3))\n"
+                  "\t\treturn NULL;\n"
+                  "\tsrc = kvmalloc(data_size, GFP_KERNEL);\n"
+                  "\tif (!src)\n"
+                  "\t\treturn NULL;\n"
+                  "\tif (copy_from_user(src, ubuf, data_size)) {\n"
+                  "\t\tkvfree(src);\n"
+                  "\t\treturn NULL;\n"
+                  "\t}\n"
+                  "\tmemcpy(&exc, src, 4);\n"
+                  "\tmemcpy(&count, src + 4, 4);\n"
+                  "\tif (exc != 0 || count < 50 || count > 4096) {\n"
+                  "\t\tkvfree(src);\n"
+                  "\t\treturn NULL;\n"
+                  "\t}\n"
+                  "\tfor (i = 0; i < count; i++) {\n"
+                  "\t\ts32 slen;\n"
+                  "\t\tsize_t bytes, rec_len;\n\n"
+                  "\t\tif (off + 4 > data_size) {\n"
+                  "\t\t\tkvfree(src);\n"
+                  "\t\t\treturn NULL;\n"
+                  "\t\t}\n"
+                  "\t\tmemcpy(&slen, src + off, 4);\n"
+                  "\t\tif (slen == -1) {\n"
+                  "\t\t\toff += 4;\n"
+                  "\t\t\tcontinue;\n"
+                  "\t\t}\n"
+                  "\t\tif (slen < 0 || slen > 512) {\n"
+                  "\t\t\tkvfree(src);\n"
+                  "\t\t\treturn NULL;\n"
+                  "\t\t}\n"
+                  "\t\tbytes = ((size_t)(slen + 1) * 2 + 3) & ~(size_t)3;\n"
+                  "\t\trec_len = 4 + bytes;\n"
+                  "\t\tif (off + rec_len > data_size) {\n"
+                  "\t\t\tkvfree(src);\n"
+                  "\t\t\treturn NULL;\n"
+                  "\t\t}\n"
+                  "\t\tif (!dropped_any &&\n"
+                  "\t\t    utf16le_contains_lineage_ci((const u16 *)(src + off + 4), slen))\n"
+                  "\t\t\tdropped_any = true;\n"
+                  "\t\toff += rec_len;\n"
+                  "\t}\n"
+                  "\tif (off != data_size || !dropped_any) {\n"
+                  "\t\tkvfree(src);\n"
+                  "\t\treturn NULL;\n"
+                  "\t}\n"
+                  "\tdst = kvmalloc(data_size, GFP_KERNEL);\n"
+                  "\tif (!dst) {\n"
+                  "\t\tkvfree(src);\n"
+                  "\t\treturn NULL;\n"
+                  "\t}\n"
+                  "\tmemcpy(dst, &exc, 4);\n"
+                  "\toff = 8;\n"
+                  "\tfor (i = 0; i < count; i++) {\n"
+                  "\t\ts32 slen;\n"
+                  "\t\tsize_t bytes, rec_len;\n\n"
+                  "\t\tmemcpy(&slen, src + off, 4);\n"
+                  "\t\tif (slen == -1) {\n"
+                  "\t\t\tmemcpy(dst + woff, src + off, 4);\n"
+                  "\t\t\toff += 4;\n"
+                  "\t\t\twoff += 4;\n"
+                  "\t\t\tkept++;\n"
+                  "\t\t\tcontinue;\n"
+                  "\t\t}\n"
+                  "\t\tbytes = ((size_t)(slen + 1) * 2 + 3) & ~(size_t)3;\n"
+                  "\t\trec_len = 4 + bytes;\n"
+                  "\t\tif (!utf16le_contains_lineage_ci((const u16 *)(src + off + 4), slen)) {\n"
+                  "\t\t\tmemcpy(dst + woff, src + off, rec_len);\n"
+                  "\t\t\twoff += rec_len;\n"
+                  "\t\t\tkept++;\n"
+                  "\t\t}\n"
+                  "\t\toff += rec_len;\n"
+                  "\t}\n"
+                  "\tmemcpy(dst + 4, &kept, 4);\n"
+                  "\tkvfree(src);\n"
+                  "\t*out_size = woff;\n"
+                  "\treturn dst;\n"
+                  "}\n\n"
+              )
+
+              m_bt = re.search(r'static\s+void\s+binder_transaction\s*\([^)]*\)\s*\{', src_bd, re.S)
+              if not m_bt:
+                  print("ERROR: binder_transaction not found in drivers/android/binder.c", file=sys.stderr)
+                  sys.exit(1)
+              src_bd = src_bd[:m_bt.start()] + bd_helper + src_bd[m_bt.start():]
+              m_bt = re.search(r'static\s+void\s+binder_transaction\s*\([^)]*\)\s*\{', src_bd, re.S)
+
+              # Find end of binder_transaction via brace matching
+              depth, pos = 1, m_bt.end()
+              while pos < len(src_bd) and depth > 0:
+                  if src_bd[pos] == '{':
+                      depth += 1
+                  elif src_bd[pos] == '}':
+                      depth -= 1
+                  pos += 1
+              if depth != 0:
+                  print("ERROR: unbalanced braces in binder_transaction", file=sys.stderr)
+                  sys.exit(1)
+
+              bt_body = src_bd[m_bt.end():pos]
+
+              # 5a. Locate t->buffer = binder_alloc_new_buf(&target_proc->alloc, tr->data_size,
+              m_alloc = re.search(
+                  r'([ \t]*t->buffer\s*=\s*binder_alloc_new_buf\s*\(\s*&target_proc->alloc\s*,\s*)tr->data_size(\s*,)',
+                  bt_body,
+              )
+              if not m_alloc:
+                  print("ERROR: binder_alloc_new_buf anchor not found in binder_transaction", file=sys.stderr)
+                  sys.exit(1)
+              pre_alloc = (
+                  "\tvoid *filtered_buf = NULL;\n"
+                  "\tbinder_size_t filtered_data_size = tr->data_size;\n\n"
+                  "\tif (reply && tr->offsets_size == 0 && extra_buffers_size == 0 &&\n"
+                  "\t    tr->data_size >= 2048 && tr->data_size <= 262144 &&\n"
+                  "\t    proc->tsk && strcmp(proc->tsk->comm, \"servicemanager\") == 0 &&\n"
+                  "\t    target_proc && target_proc->cred &&\n"
+                  "\t    target_proc->cred->uid.val >= 10000) {\n"
+                  "\t\tfiltered_buf = binder_filter_lineage_services(\n"
+                  "\t\t\t(const void __user *)(uintptr_t)tr->data.ptr.buffer,\n"
+                  "\t\t\ttr->data_size, &filtered_data_size);\n"
+                  "\t}\n"
+              )
+              bt_body = (
+                  bt_body[:m_alloc.start()]
+                  + pre_alloc
+                  + m_alloc.group(1) + "filtered_data_size" + m_alloc.group(2)
+                  + bt_body[m_alloc.end():]
+              )
+
+              # 5b. Free filtered_buf if IS_ERR(t->buffer)
+              m_iserr = re.search(r'(if\s*\(\s*IS_ERR\s*\(\s*t->buffer\s*\)\s*\)\s*\{)', bt_body)
+              if not m_iserr:
+                  print("ERROR: IS_ERR(t->buffer) anchor not found in binder_transaction", file=sys.stderr)
+                  sys.exit(1)
+              bt_body = (
+                  bt_body[:m_iserr.end()]
+                  + "\n\t\tkvfree(filtered_buf);\n\t\tfiltered_buf = NULL;"
+                  + bt_body[m_iserr.end():]
+              )
+
+              # 5c. Replace first binder_alloc_copy_user_to_buffer (buffer offset 0, tr->data_size)
+              m_copy = re.search(
+                  r'([ \t]*)if\s*\(\s*binder_alloc_copy_user_to_buffer\s*\(\s*&target_proc->alloc\s*,\s*t->buffer\s*,\s*0\s*,[^;]*?tr->data_size\s*\)\s*\)',
+                  bt_body,
+                  re.S,
+              )
+              if not m_copy:
+                  print("ERROR: binder_alloc_copy_user_to_buffer(0, tr->data_size) anchor not found", file=sys.stderr)
+                  sys.exit(1)
+              ind = m_copy.group(1)
+              copy_repl = (
+                  f"{ind}if (filtered_buf) {{\n"
+                  f"{ind}\tbinder_alloc_copy_to_buffer(&target_proc->alloc,\n"
+                  f"{ind}\t\t\t\t    t->buffer, 0,\n"
+                  f"{ind}\t\t\t\t    filtered_buf,\n"
+                  f"{ind}\t\t\t\t    filtered_data_size);\n"
+                  f"{ind}\tkvfree(filtered_buf);\n"
+                  f"{ind}\tfiltered_buf = NULL;\n"
+                  f"{ind}}} else " + m_copy.group(0).lstrip()
+              )
+              bt_body = bt_body[:m_copy.start()] + copy_repl + bt_body[m_copy.end():]
+
+              # 5d. Update ALIGN(tr->data_size, sizeof(void *)) inside binder_transaction to use filtered_data_size
+              align_cnt = bt_body.count("ALIGN(tr->data_size, sizeof(void *))")
+              if align_cnt == 0:
+                  print("ERROR: ALIGN(tr->data_size, sizeof(void *)) not found in binder_transaction", file=sys.stderr)
+                  sys.exit(1)
+              bt_body = bt_body.replace(
+                  "ALIGN(tr->data_size, sizeof(void *))",
+                  "ALIGN(filtered_data_size, sizeof(void *))",
+              )
+
+              src_bd = src_bd[:m_bt.end()] + bt_body + src_bd[pos:]
+              p_bd.write_text(src_bd)
+              print(f"[OK] Patched binder_transaction in drivers/android/binder.c (ALIGN replacements={align_cnt})")
           EOF
           echo "=== VERIFY LINEAGE OVERLAY + PROCFS PATCHES ==="
           grep -n -C 3 'is_lineage_overlay_hidden_for_current' fs/namei.c || true
           grep -n -C 3 'lineage_procfs_seq_scrub' fs/seq_file.c || true
           grep -n -C 3 'lineage_procfs_readlink_scrub' fs/proc/base.c || true
           grep -n -C 3 'is_lineage_overlay_dir_hidden' fs/readdir.c || true
+          grep -n -C 3 'binder_filter_lineage_services' drivers/android/binder.c || true
 
       - name: Cau hinh kernel va kiem tra CONFIG DIFF
         working-directory: kernel
